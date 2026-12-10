@@ -18,12 +18,17 @@ package tlscertificate_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	certificatesv1 "k8s.io/api/certificates/v1"
 
 	tlscertificate "github.com/deckhouse/module-sdk/common-hooks/tls-certificate"
 	"github.com/deckhouse/module-sdk/pkg"
@@ -97,20 +102,21 @@ func generateCertSnapshot(t *testing.T, caExpiry, certExpiry time.Duration) pkg.
 // was not set.
 func extractCertValues(t *testing.T, v pkg.PatchableValuesCollector, path string) tlscertificate.CertValues {
 	t.Helper()
-	patches := v.GetPatches()
-	require.NotEmpty(t, patches, "expected the hook to write certificate values")
+	var cv tlscertificate.CertValues
+	readValuePatch(t, v, path, &cv)
+	return cv
+}
 
+func readValuePatch(t *testing.T, v pkg.PatchableValuesCollector, path string, out any) {
+	t.Helper()
 	want := "/" + replaceDots(path)
-	for _, op := range patches {
-		if op.Path != want {
-			continue
+	for _, op := range v.GetPatches() {
+		if op.Path == want {
+			require.NoError(t, json.Unmarshal(op.Value, out))
+			return
 		}
-		var cv tlscertificate.CertValues
-		require.NoError(t, json.Unmarshal(op.Value, &cv))
-		return cv
 	}
-	t.Fatalf("no patch operation at %q (got %+v)", want, patches)
-	return tlscertificate.CertValues{}
+	t.Fatalf("no patch operation at %q", want)
 }
 
 // replaceDots converts a dotted path into a JSON-Pointer style segmentation.
@@ -361,4 +367,99 @@ func TestGenSelfSignedTLS_CommonCAWithCustomFieldName(t *testing.T) {
 	parsedCert, err := certificate.ParseCertificate([]byte(cv.Crt))
 	require.NoError(t, err)
 	assert.Equal(t, "cert-name", parsedCert.Issuer.CommonName)
+}
+
+// reissueCA creates a new CA certificate with the original signing key and validity.
+func reissueCA(t *testing.T, ca *certificate.Authority, name string, usage x509.KeyUsage, extended ...x509.ExtKeyUsage) string {
+	t.Helper()
+	template, pair, err := certificate.ParseCertificatesFromPEM(ca.Cert, ca.Cert, ca.Key)
+	require.NoError(t, err)
+	template.RawSubject = nil
+	template.Subject.CommonName = name
+	template.KeyUsage = usage
+	template.ExtKeyUsage = extended
+	der, err := x509.CreateCertificate(rand.Reader, template, template, template.PublicKey, pair.PrivateKey)
+	require.NoError(t, err)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func runWithTLSValues(t *testing.T, conf tlscertificate.GenSelfSignedTLSHookConf, seed map[string]any) pkg.PatchableValuesCollector {
+	t.Helper()
+	overlay, err := json.Marshal(seed)
+	require.NoError(t, err)
+	return runTLSHook(t, conf, nil, string(overlay))
+}
+
+func requireTrustedBundle(t *testing.T, bundle tlscertificate.CertValues) {
+	t.Helper()
+	leaf, err := certificate.ParseCertificate([]byte(bundle.Crt))
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM([]byte(bundle.CA)))
+	_, err = leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: expectedSANs[0]})
+	require.NoError(t, err)
+}
+
+func TestGenSelfSignedTLS_RejectsDifferentIssuerWithSameKey(t *testing.T) {
+	conf := defaultConf()
+	conf.FullValuesPathPrefix = "bundle"
+	conf.CommonCAValuesPath = "shared"
+	ca, err := certificate.GenerateCA("original issuer", certificate.WithCAExpiry(tenYears))
+	require.NoError(t, err)
+	values := runWithTLSValues(t, conf, map[string]any{
+		"shared": map[string]string{"crt": string(ca.Cert), "key": string(ca.Key)},
+	})
+	bundle := extractCertValues(t, values, conf.Path())
+	require.Equal(t, string(ca.Cert), bundle.CA)
+	requireTrustedBundle(t, bundle)
+
+	conf.CommonCAValuesPath = ""
+	bundle.CA = reissueCA(t, ca, "renamed issuer", x509.KeyUsageCertSign)
+	values = runWithTLSValues(t, conf, map[string]any{"bundle": bundle})
+	requireTrustedBundle(t, extractCertValues(t, values, conf.Path()))
+}
+
+func TestGenSelfSignedTLS_ReplacesCommonCAWithoutCertSign(t *testing.T) {
+	conf := defaultConf()
+	conf.FullValuesPathPrefix = "bundle"
+	conf.CommonCAValuesPath = "shared"
+	ca, err := certificate.GenerateCA("common CA", certificate.WithCAExpiry(tenYears))
+	require.NoError(t, err)
+	shared := map[string]string{
+		"crt": reissueCA(t, ca, "common CA", x509.KeyUsageDigitalSignature),
+		"key": string(ca.Key),
+	}
+	values := runWithTLSValues(t, conf, map[string]any{"shared": shared})
+	bundle := extractCertValues(t, values, conf.Path())
+	requireTrustedBundle(t, bundle)
+
+	var sharedCert, sharedKey string
+	readValuePatch(t, values, "shared.crt", &sharedCert)
+	readValuePatch(t, values, "shared.key", &sharedKey)
+	require.Equal(t, bundle.CA, sharedCert)
+	_, err = tls.X509KeyPair([]byte(sharedCert), []byte(sharedKey))
+	require.NoError(t, err)
+	values = runWithTLSValues(t, conf, map[string]any{
+		"shared": map[string]string{"crt": sharedCert, "key": sharedKey},
+		"bundle": bundle,
+	})
+	require.True(t, bundle == extractCertValues(t, values, conf.Path()), "the repaired bundle changed on retry")
+}
+
+func TestGenSelfSignedTLS_CommonCARestrictsLeafUsage(t *testing.T) {
+	conf := defaultConf()
+	conf.CommonCAValuesPath = "shared"
+	conf.Usages = []certificatesv1.KeyUsage{certificatesv1.UsageClientAuth, certificatesv1.UsageServerAuth}
+	ca, err := certificate.GenerateCA("common CA", certificate.WithCAExpiry(tenYears))
+	require.NoError(t, err)
+	in := helpers.NewInputBuilder(t).
+		WithValuesMap(map[string]any{"shared": map[string]string{
+			"crt": reissueCA(t, ca, "common CA", x509.KeyUsageCertSign, x509.ExtKeyUsageClientAuth),
+			"key": string(ca.Key),
+		}}).Build()
+	err = tlscertificate.GenSelfSignedTLS(conf)(t.Context(), in)
+	var invalid x509.CertificateInvalidError
+	require.ErrorAs(t, err, &invalid)
+	require.Equal(t, x509.IncompatibleUsage, invalid.Reason)
+	require.Empty(t, in.Values.GetPatches())
 }
