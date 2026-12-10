@@ -304,6 +304,8 @@ func remapModuleHookConfig(cfg *pkg.HookConfig, out *gohook.HookConfig) {
 	if cfg.OnAfterDeleteHelm != nil {
 		out.OnAfterDeleteHelm = ptr.To(cfg.OnAfterDeleteHelm.Order)
 	}
+
+	out.EnabledCondition = cfg.EnabledCondition
 }
 
 func remapApplicationHookConfig(cfg *pkg.ApplicationHookConfig, out *gohook.HookConfig) {
@@ -338,6 +340,8 @@ func remapApplicationHookConfig(cfg *pkg.ApplicationHookConfig, out *gohook.Hook
 	if cfg.OnAfterDeleteHelm != nil {
 		out.OnAfterDeleteHelm = ptr.To(cfg.OnAfterDeleteHelm.Order)
 	}
+
+	out.EnabledCondition = cfg.EnabledCondition
 }
 
 // bindingAllowFailure fans the hook-level AllowFailure out to a binding,
