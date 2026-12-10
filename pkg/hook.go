@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
+	"github.com/itchyny/gojq"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -149,6 +151,11 @@ type HookConfig struct {
 	AllowFailure bool
 	Queue        string
 
+	// EnabledCondition is an optional jq boolean expression evaluated against the package values
+	// to dynamically enable or disable the hook. Empty means the hook is always enabled.
+	// Note: for modules, this is only supported when Module v2 (package engine) is enabled.
+	EnabledCondition string
+
 	Settings *HookConfigSettings
 }
 
@@ -167,6 +174,10 @@ func (cfg *HookConfig) Validate() error {
 		if err := k.Validate(); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("kubernetes config with name '%s': %w", k.Name, err))
 		}
+	}
+
+	if err := validateEnabledCondition(cfg.EnabledCondition); err != nil {
+		errs = errors.Join(errs, err)
 	}
 
 	return errs
@@ -209,6 +220,10 @@ type ApplicationHookConfig struct {
 	AllowFailure bool
 	Queue        string
 
+	// EnabledCondition is an optional jq boolean expression evaluated against the package values
+	// to dynamically enable or disable the hook. Empty means the hook is always enabled.
+	EnabledCondition string
+
 	Settings *HookConfigSettings
 }
 
@@ -227,7 +242,29 @@ func (cfg *ApplicationHookConfig) Validate() error {
 		}
 	}
 
+	if err := validateEnabledCondition(cfg.EnabledCondition); err != nil {
+		errs = errors.Join(errs, err)
+	}
+
 	return errs
+}
+
+func validateEnabledCondition(expr string) error {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil
+	}
+
+	query, err := gojq.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("enabledCondition: parse jq %q: %w", trimmed, err)
+	}
+
+	if _, err := gojq.Compile(query); err != nil {
+		return fmt.Errorf("enabledCondition: compile jq %q: %w", trimmed, err)
+	}
+
+	return nil
 }
 
 // GetMetadata implements HookConfigLike.

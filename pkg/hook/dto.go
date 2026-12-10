@@ -38,6 +38,9 @@ type HookConfig struct {
 	OnBeforeDeleteHelm *uint `yaml:"beforeDeleteHelm,omitempty" json:"beforeDeleteHelm,omitempty"`
 	OnAfterDeleteHelm  *uint `yaml:"afterDeleteHelm,omitempty" json:"afterDeleteHelm,omitempty"`
 	AllowFailure       *bool `yaml:"allowFailure,omitempty" json:"allowFailure,omitempty"`
+	// EnabledCondition is an optional jq boolean expression to dynamically enable or disable the hook.
+	// Note: for modules, this is only supported when Module v2 (package engine) is enabled.
+	EnabledCondition string `yaml:"enabledCondition,omitempty" json:"enabledCondition,omitempty"`
 
 	Settings *HookConfigSettings `yaml:"settings,omitempty" json:"settings,omitempty"`
 
