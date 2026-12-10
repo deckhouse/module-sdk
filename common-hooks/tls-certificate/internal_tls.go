@@ -21,13 +21,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/cloudflare/cfssl/config"
 	"github.com/cloudflare/cfssl/csr"
+	"github.com/cloudflare/cfssl/signer/local"
 	certificatesv1 "k8s.io/api/certificates/v1"
-	"k8s.io/utils/net"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/deckhouse/deckhouse/pkg/log"
 
@@ -165,15 +166,10 @@ var JQFilterTLS = `{
 
 // RegisterInternalTLSHookEM must be used for external modules
 //
-// Register hook which save tls cert in values from secret.
-// If secret is not created hook generate CA with long expired time
-// and generate tls cert for passed domains signed with generated CA.
-// That CA cert and TLS cert and private key MUST save in secret with helm.
-// Otherwise, every d8 restart will generate new tls cert.
-// Tls cert also has long expired time same as CA 87600h == 10 years.
-// Therese tls cert often use for in cluster https communication
-// with service which order tls
-// Clients need to use CA cert for verify connection
+// The hook copies the TLS bundle from the Secret binding snapshot into values.
+// While the snapshot is empty, it reuses a valid bundle from values across hook runs.
+// It issues a new bundle when the selected bundle is missing or needs renewal.
+// The module's Helm chart must persist the resulting CA, certificate and key in the Secret.
 func RegisterInternalTLSHookEM(conf GenSelfSignedTLSHookConf) bool {
 	return registry.RegisterFunc(GenSelfSignedTLSConfig(conf), GenSelfSignedTLS(conf))
 }
@@ -272,36 +268,31 @@ func GenSelfSignedTLS(conf GenSelfSignedTLSHookConf) func(ctx context.Context, i
 		certOutdatedDuration = conf.CertOutdatedDuration
 	}
 
+	certConfig := SelfSignedCertValues{
+		CN:                 conf.CN,
+		KeyAlgorithm:       keyAlgorithm,
+		KeySize:            keySize,
+		Usages:             usages,
+		CAExpireDuration:   caExpiryDuration,
+		CertExpireDuration: certExpiryDuration,
+	}
+
 	return func(_ context.Context, input *pkg.HookInput) error {
-		if conf.BeforeHookCheck != nil {
-			passed := conf.BeforeHookCheck(input)
-			if !passed {
-				return nil
-			}
+		if conf.BeforeHookCheck != nil && !conf.BeforeHookCheck(input) {
+			return nil
 		}
 
-		var cert *certificate.Certificate
-
-		cn, sans := conf.CN, conf.SANs(input)
-
-		certs, err := objectpatch.UnmarshalToStruct[certificate.Certificate](input.Snapshots, InternalTLSSnapshotKey)
+		want := certConfig
+		want.SANs = conf.SANs(input)
+		current, err := currentTLSValues(input, conf.Path())
 		if err != nil {
-			return fmt.Errorf("unmarshal to struct: %w", err)
+			return err
 		}
 
-		var auth *certificate.Authority
-
-		mustGenerate := false
-
-		useCommonCA := conf.CommonCAValuesPath != ""
-
-		// 1) get and validate common ca
-		// 2) if not valid:
-		// 2.1) regenerate common ca
-		// 2.2) save new common ca in values
-		// 2.3) mark certificates to regenerate
-		if useCommonCA {
-			auth, err = getCommonCA(input, conf.CommonCAPath(), conf.CACertField(), conf.CAKeyField(), caExpiryDuration, caOutdatedDuration)
+		if conf.CommonCAValuesPath != "" {
+			certPath := conf.CommonCAPath() + "." + conf.CACertField()
+			keyPath := conf.CommonCAPath() + "." + conf.CAKeyField()
+			want.CA, err = getCommonCA(input, certPath, keyPath, want.CAExpireDuration, caOutdatedDuration)
 			if err != nil {
 				commonCACanonicalName := conf.CommonCACanonicalName
 
@@ -309,78 +300,32 @@ func GenSelfSignedTLS(conf GenSelfSignedTLSHookConf) func(ctx context.Context, i
 					commonCACanonicalName = conf.CN
 				}
 
-				auth, err = certificate.GenerateCA(
-					commonCACanonicalName,
-					certificate.WithKeyAlgo(keyAlgorithm),
-					certificate.WithKeySize(keySize),
-					certificate.WithCAExpiry(caExpiryDuration))
+				want.CA, err = want.generateCA(commonCACanonicalName)
 				if err != nil {
-					return fmt.Errorf("generate ca: %w", err)
+					return err
 				}
-
-				input.Values.Set(conf.CommonCAPath()+"."+conf.CACertField(), string(auth.Cert))
-				input.Values.Set(conf.CommonCAPath()+"."+conf.CAKeyField(), string(auth.Key))
-
-				mustGenerate = true
+				input.Values.Set(certPath, string(want.CA.Cert))
+				input.Values.Set(keyPath, string(want.CA.Key))
 			}
 		}
 
-		// if no certificate - regenerate
-		if len(certs) == 0 {
-			mustGenerate = true
-		}
-
-		// 1) take first certificate
-		// 2) check certificate ca outdated
-		// 3) if using common CA - compare cert CA and common CA (if different - mark outdated)
-		// 4) check certificate outdated
-		// 5) if CA or cert outdated - regenerate
-		if len(certs) > 0 {
-			// Certificate is in the snapshot => load it.
-			cert = &certs[0]
-
-			// update certificate if less than 6 month left. We create certificate for 10 years, so it looks acceptable
-			// and we don't need to create Crontab schedule
-			caOutdated, err := isOutdatedCA(cert.CA, caExpiryDuration, caOutdatedDuration)
-			if err != nil {
-				input.Logger.Warn("is outdated ca", log.Err(err))
+		if err := current.validate(want, caOutdatedDuration, certOutdatedDuration); err != nil {
+			if current != (CertValues{}) {
+				input.Logger.Warn("reissuing TLS certificate", log.Err(err))
 			}
-
-			// if common ca and cert ca is not equal - regenerate cert
-			if useCommonCA && !slices.Equal(auth.Cert, cert.CA) {
-				input.Logger.Warn("common ca is not equal cert ca")
-
-				caOutdated = true
-			}
-
-			certOutdated, err := isIrrelevantCert(cert.Cert, sans, certExpiryDuration, certOutdatedDuration)
-			if err != nil {
-				input.Logger.Warn("is irrelevant cert", log.Err(err))
-			}
-
-			// In case of errors, both these flags are false to avoid regeneration loop for the
-			// certificate.
-			mustGenerate = caOutdated || certOutdated
-		}
-
-		if mustGenerate {
-			cert, err = generateNewSelfSignedTLS(SelfSignedCertValues{
-				CA:                 auth,
-				CN:                 cn,
-				KeyAlgorithm:       keyAlgorithm,
-				KeySize:            keySize,
-				SANs:               sans,
-				Usages:             usages,
-				CAExpireDuration:   caExpiryDuration,
-				CertExpireDuration: certExpiryDuration,
-			})
-
+			cert, err := generateNewSelfSignedTLS(want)
 			if err != nil {
 				return fmt.Errorf("generate new self signed tls: %w", err)
 			}
+			current = convCertToValues(cert)
+			// A shared CA can impose additional constraints on what it may sign.
+			// Verify the new bundle before publishing it, without the renewal window.
+			if err := current.validate(want, 0, 0); err != nil {
+				return fmt.Errorf("verify newly issued TLS certificate: %w", err)
+			}
 		}
 
-		input.Values.Set(conf.Path(), convCertToValues(cert))
+		input.Values.Set(conf.Path(), current)
 
 		return nil
 	}
@@ -390,6 +335,70 @@ type CertValues struct {
 	CA  string `json:"ca"`
 	Crt string `json:"crt"`
 	Key string `json:"key"`
+}
+
+func currentTLSValues(input *pkg.HookInput, valuesPath string) (CertValues, error) {
+	certs, err := objectpatch.UnmarshalToStruct[certificate.Certificate](input.Snapshots, InternalTLSSnapshotKey)
+	if err != nil {
+		return CertValues{}, fmt.Errorf("unmarshal TLS snapshot: %w", err)
+	}
+	if len(certs) > 0 {
+		return convCertToValues(&certs[0]), nil
+	}
+
+	v := input.Values.Get(valuesPath)
+	return CertValues{
+		CA:  v.Get("ca").String(),
+		Crt: v.Get("crt").String(),
+		Key: v.Get("key").String(),
+	}, nil
+}
+
+func (v CertValues) validate(want SelfSignedCertValues, caOutdated, certOutdated time.Duration) error {
+	ca, keyPair, err := certificate.ParseCertificatesFromPEM([]byte(v.CA), []byte(v.Crt), []byte(v.Key))
+	if err != nil {
+		return err
+	}
+	leaf, err := x509.ParseCertificate(keyPair.Certificate[0])
+	if err != nil {
+		return err
+	}
+	if want.CA != nil && v.CA != string(want.CA.Cert) {
+		return errors.New("certificate CA differs from the common CA")
+	}
+	if isOutdated(ca, want.CAExpireDuration, caOutdated) || isOutdated(leaf, want.CertExpireDuration, certOutdated) {
+		return errors.New("certificate or CA is outside the configured validity period")
+	}
+	if !hasExpectedSANs(leaf, want.SANs) {
+		return errors.New("certificate SANs differ from the configured SANs")
+	}
+	return verifyCertificateChain(leaf, ca, want.Usages)
+}
+
+func verifyCertificateChain(leaf, ca *x509.Certificate, usages []string) error {
+	if leaf.Equal(ca) {
+		return errors.New("TLS certificate is its own CA")
+	}
+	profile := config.SigningProfile{Usage: usages}
+	ku, eku, _ := profile.Usages()
+	if leaf.KeyUsage != ku || len(leaf.UnknownExtKeyUsage) != 0 ||
+		!sets.New(leaf.ExtKeyUsage...).Equal(sets.New(eku...)) {
+		return errors.New("certificate key usages differ from the configured usages")
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	if len(eku) == 0 {
+		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageAny}
+	}
+	// Verify accepts a chain that permits any requested usage. Each usage
+	// advertised by this certificate must be permitted by its CA.
+	for _, usage := range eku {
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{usage}}); err != nil {
+			return fmt.Errorf("verify TLS certificate chain: %w", err)
+		}
+	}
+	return nil
 }
 
 // The certificate mapping "cert" -> "crt". We are migrating to "crt" naming for certificates
@@ -405,13 +414,13 @@ func convCertToValues(cert *certificate.Certificate) CertValues {
 var ErrCertificateIsNotFound = errors.New("certificate is not found")
 var ErrCAIsInvalidOrOutdated = errors.New("ca is invalid or outdated")
 
-func getCommonCA(input *pkg.HookInput, valKey, certField, keyField string, caExpiryDuration, caOutdatedDuration time.Duration) (*certificate.Authority, error) {
-	certVal, ok := input.Values.GetOk(valKey + "." + certField)
+func getCommonCA(input *pkg.HookInput, certPath, keyPath string, caExpiryDuration, caOutdatedDuration time.Duration) (*certificate.Authority, error) {
+	certVal, ok := input.Values.GetOk(certPath)
 	if !ok {
 		return nil, ErrCertificateIsNotFound
 	}
 
-	keyVal, ok := input.Values.GetOk(valKey + "." + keyField)
+	keyVal, ok := input.Values.GetOk(keyPath)
 	if !ok {
 		return nil, ErrCertificateIsNotFound
 	}
@@ -421,35 +430,39 @@ func getCommonCA(input *pkg.HookInput, valKey, certField, keyField string, caExp
 		Key:  []byte(keyVal.String()),
 	}
 
-	outdated, err := isOutdatedCA(auth.Cert, caExpiryDuration, caOutdatedDuration)
+	ca, err := certificate.ParseCertificate(auth.Cert)
 	if err != nil {
 		input.Logger.Error("is outdated ca", log.Err(err))
 
 		return nil, err
 	}
 
-	if !outdated {
-		return auth, nil
+	if !ca.IsCA || (ca.KeyUsage != 0 && ca.KeyUsage&x509.KeyUsageCertSign == 0) {
+		return nil, ErrCAIsInvalidOrOutdated
 	}
-
-	return nil, ErrCAIsInvalidOrOutdated
+	if isOutdated(ca, caExpiryDuration, caOutdatedDuration) {
+		return nil, ErrCAIsInvalidOrOutdated
+	}
+	return auth, nil
 }
 
-// generateNewSelfSignedTLS
-//
-// if you pass ca - it will be used to sign new certificate
-// if pass nil ca - it will be generate to sign new certificate
+func (p SelfSignedCertValues) generateCA(name string) (*certificate.Authority, error) {
+	ca, err := certificate.GenerateCA(name,
+		certificate.WithKeyAlgo(p.KeyAlgorithm),
+		certificate.WithKeySize(p.KeySize),
+		certificate.WithCAExpiry(p.CAExpireDuration))
+	if err != nil {
+		return nil, fmt.Errorf("generate ca: %w", err)
+	}
+	return ca, nil
+}
+
 func generateNewSelfSignedTLS(input SelfSignedCertValues) (*certificate.Certificate, error) {
 	if input.CA == nil {
 		var err error
-
-		input.CA, err = certificate.GenerateCA(
-			input.CN,
-			certificate.WithKeyAlgo(input.KeyAlgorithm),
-			certificate.WithKeySize(input.KeySize),
-			certificate.WithCAExpiry(input.CAExpireDuration))
+		input.CA, err = input.generateCA(input.CN)
 		if err != nil {
-			return nil, fmt.Errorf("generate ca: %w", err)
+			return nil, err
 		}
 	}
 
@@ -469,69 +482,28 @@ func generateNewSelfSignedTLS(input SelfSignedCertValues) (*certificate.Certific
 	return cert, nil
 }
 
-// check certificate duration and SANs list
-func isIrrelevantCert(certData []byte, desiredSANSs []string, certExpiryDuration, certOutdatedDuration time.Duration) (bool, error) {
-	cert, err := certificate.ParseCertificate(certData)
-	if err != nil {
-		return false, fmt.Errorf("parse certificate: %w", err)
-	}
-
-	if cert.NotAfter.Sub(cert.NotBefore) != certExpiryDuration {
-		return true, nil
-	}
-
-	if time.Until(cert.NotAfter) < certOutdatedDuration {
-		return true, nil
-	}
-
-	var dnsNames, ipAddrs []string
-	for _, san := range desiredSANSs {
-		if net.IsIPv4String(san) {
-			ipAddrs = append(ipAddrs, san)
-		} else {
-			dnsNames = append(dnsNames, san)
-		}
-	}
-
-	if !arraysAreEqual(dnsNames, cert.DNSNames) {
-		return true, nil
-	}
-
-	if len(ipAddrs) > 0 {
-		certIPs := make([]string, 0, len(cert.IPAddresses))
-		for _, cip := range cert.IPAddresses {
-			certIPs = append(certIPs, cip.String())
-		}
-
-		if !arraysAreEqual(ipAddrs, certIPs) {
-			return true, nil
-		}
-	}
-
-	return false, nil
+func isOutdated(cert *x509.Certificate, expiry, outdated time.Duration) bool {
+	// X.509 validity timestamps have whole-second precision.
+	return cert.NotAfter.Sub(cert.NotBefore) != expiry.Truncate(time.Second) ||
+		time.Now().Before(cert.NotBefore) || time.Until(cert.NotAfter) < outdated
 }
 
-func isOutdatedCA(ca []byte, caExpiryDuration, caOutdatedDuration time.Duration) (bool, error) {
-	// Issue a new certificate if there is no CA in the secret.
-	// Without CA it is not possible to validate the certificate.
-	if len(ca) == 0 {
-		return true, nil
-	}
+func hasExpectedSANs(cert *x509.Certificate, desiredSANs []string) bool {
+	// Use the signer's classification and canonical form for each SAN type.
+	var expected x509.Certificate
+	local.OverrideHosts(&expected, desiredSANs)
+	return arraysAreEqual(cert.DNSNames, expected.DNSNames) &&
+		arraysAreEqual(cert.EmailAddresses, expected.EmailAddresses) &&
+		arraysAreEqual(sanStrings(cert.IPAddresses), sanStrings(expected.IPAddresses)) &&
+		arraysAreEqual(sanStrings(cert.URIs), sanStrings(expected.URIs))
+}
 
-	cert, err := certificate.ParseCertificate(ca)
-	if err != nil {
-		return false, fmt.Errorf("parse certificate: %w", err)
+func sanStrings[T fmt.Stringer](sans []T) []string {
+	names := make([]string, len(sans))
+	for i, san := range sans {
+		names[i] = san.String()
 	}
-
-	if cert.NotAfter.Sub(cert.NotBefore) != caExpiryDuration {
-		return true, nil
-	}
-
-	if time.Until(cert.NotAfter) < caOutdatedDuration {
-		return true, nil
-	}
-
-	return false, nil
+	return names
 }
 
 // DefaultSANs helper to generate list of sans for certificate
