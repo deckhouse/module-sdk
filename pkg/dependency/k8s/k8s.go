@@ -43,8 +43,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"github.com/deckhouse/module-sdk/pkg"
 )
@@ -96,7 +96,7 @@ func NewClient(opts ...pkg.KubernetesOption) (*Client, error) {
 		utilruntime.Must(builder.AddToScheme(scheme))
 	}
 
-	restConfig := ctrl.GetConfigOrDie()
+	restConfig := config.GetConfigOrDie()
 
 	cOpts := client.Options{
 		Scheme: scheme,
