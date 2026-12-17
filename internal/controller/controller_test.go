@@ -192,4 +192,16 @@ func TestRemapHookConfigAllowFailure(t *testing.T) {
 		assert.Equal(t, ptr.To(true), out.Schedule[0].AllowFailure)
 		assert.Equal(t, ptr.To(true), out.Kubernetes[0].AllowFailure)
 	})
+
+	t.Run("EnabledCondition is propagated for module and application hooks", func(t *testing.T) {
+		modOut := remapHookConfigToGohook(&pkg.HookConfig{
+			EnabledCondition: `.global.enabled == true`,
+		})
+		assert.Equal(t, `.global.enabled == true`, modOut.EnabledCondition)
+
+		appOut := remapHookConfigToGohook(&pkg.ApplicationHookConfig{
+			EnabledCondition: `.feature.enabled == true`,
+		})
+		assert.Equal(t, `.feature.enabled == true`, appOut.EnabledCondition)
+	})
 }
