@@ -80,11 +80,25 @@ var _ = sccc.RegisterHook(sccc.Args{
     D8ConfigStorageClassParamName: "dataStorageClass", // → myModule.dataStorageClass instead of .storageClass
     AllowEmptyDir:                 true,               // keep d8_emptydir_usage at 0 when falling back to emptyDir
     BeforeHookCheck: func(input *pkg.HookInput) bool {
-        // Skip the hook entirely when, e.g., the module is disabled.
-        return input.Values.Get("myModule.enabled").Bool()
+        // Skip the hook when the workload is not rendered. Use the same
+        // condition as the Helm template of the workload.
+        return input.Values.Get("myModule.data.enabled").Bool()
     },
 })
 ```
+
+When `BeforeHookCheck` returns `false`, the hook only resets `d8_emptydir_usage` to `0`: values, PVCs and workloads are left untouched.
+
+## Several storage classes in one module
+
+One registration serves one group of resources: the workloads and their PVCs that share a storage class and are recreated together. The hook takes the current class from the first PVC that is not being deleted. If that class is set and differs from the effective one, the hook deletes **every** PVC of the group that is not already being deleted. If a module needs several storage classes, call `RegisterHook` once per group and follow these rules:
+
+- **Own label selector.** The selectors of different groups must not overlap, otherwise changing the class of one group deletes the data of another.
+- **Own config parameter.** Set `D8ConfigStorageClassParamName` for every group except the one that uses `storageClass`. Such a group never reads `<module>.storageClass`: when its parameter is absent from the module config, it uses the class of the existing PVC, then `global.modules.storageClass`, then the cluster default. Mention this in the parameter description.
+- **Own values path.** Set `InternalValuesSubPath`, and make both the PVC and the workload templates of the group read that path.
+- **Same condition as Helm.** If the group is optional, set `BeforeHookCheck` to the condition its templates use. Otherwise `d8_emptydir_usage` may become `1` for a workload that does not exist.
+
+Prefer a separate Go file per registration: the hook name is derived from the file name, so the `hook` label of `d8_emptydir_usage` shows which group triggered the alert.
 
 ## Hook configuration
 
@@ -100,6 +114,6 @@ This hook has both unit and functional coverage:
   - default StorageClass writes the right effective value;
   - explicit `global.modules.storageClass` overrides the default;
   - label selector scopes which PVCs participate;
-  - `BeforeHookCheck` short-circuits the hook;
+  - `BeforeHookCheck` short-circuits the hook and resets `d8_emptydir_usage`;
   - `d8_emptydir_usage` is `1` on an `emptyDir` fallback and `0` with `AllowEmptyDir` or a storage class;
   - deletion by name and by label selector, an empty match, and a failing delete.

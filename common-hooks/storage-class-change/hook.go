@@ -49,7 +49,7 @@ type Args struct {
 	InternalValuesSubPath         string `json:"internalValuesSubPath,omitempty"`
 	D8ConfigStorageClassParamName string `json:"d8ConfigStorageClassParamName,omitempty"`
 
-	// if return value is false - hook will stop its execution
+	// if return value is false - hook will reset d8_emptydir_usage to 0 and stop its execution
 	BeforeHookCheck func(input *pkg.HookInput) bool
 }
 
@@ -149,6 +149,10 @@ var podFilter = `{
 
 func storageClassChange(ctx context.Context, input *pkg.HookInput, args Args) error {
 	if args.BeforeHookCheck != nil && !args.BeforeHookCheck(input) {
+		// The metric keeps its last value between runs, so a workload that was disabled
+		// while using emptyDir would keep the alert firing.
+		setEmptyDirUsageMetric(input, args, 0.0)
+
 		return nil
 	}
 
@@ -368,16 +372,20 @@ func calculateEffectiveStorageClass(input *pkg.HookInput, args Args, currentStor
 		input.Values.Set(internalValuesPath, effectiveStorageClass)
 	}
 
+	setEmptyDirUsageMetric(input, args, emptydirUsageMetricValue)
+
+	return effectiveStorageClass, nil
+}
+
+func setEmptyDirUsageMetric(input *pkg.HookInput, args Args, value float64) {
 	input.MetricsCollector.Set(
 		"d8_emptydir_usage",
-		emptydirUsageMetricValue,
+		value,
 		map[string]string{
 			"namespace":   args.Namespace,
 			"module_name": args.ModuleName,
 		},
 	)
-
-	return effectiveStorageClass, nil
 }
 
 func storageClassesAreEqual(sc1, sc2 string) bool {
