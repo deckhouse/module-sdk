@@ -3,30 +3,35 @@
 go-module-version: go-check git-check
 	@echo "go get $(shell $(GO) list ./pkg/app)@$(shell $(GIT) rev-parse HEAD)"
 
+# Keep the Go version used by the linter and its package loader in sync with CI.
+examples examples-mod examples-test examples-lint lint generate-mod: export GOTOOLCHAIN = go$(GO_BUILDER_VERSION)
+
+EXAMPLE_DIRS := $(dir $(shell find examples -name go.mod))
+
 .PHONY: examples
 examples: go-check examples-mod examples-test examples-lint
-	@echo "Running examples tests and linting"
+	@echo "Running linter in the SDK root"
 	@$(GOLANGCI_LINT) run ./... --fix
 
 .PHONY: examples-mod
 examples-mod: go-check
-	@for dir in $$(find . -mindepth 2 -name go.mod | sed -r 's/(.*)(go.mod)/\1/g'); do \
+	@set -e; for dir in $(EXAMPLE_DIRS); do \
 		echo "Running go mod tidy in $${dir}"; \
-		cd $(CURDIR)/$${dir} && go mod tidy && cd $(CURDIR); \
+		(cd "$${dir}" && $(GO) mod tidy); \
 	done
 
 .PHONY: examples-test
 examples-test: go-check
-	@for dir in $$(find . -mindepth 2 -name go.mod | sed -r 's/(.*)(go.mod)/\1/g'); do \
+	@set -e; for dir in $(EXAMPLE_DIRS); do \
 		echo "Running tests in $${dir}"; \
-		cd $(CURDIR)/$${dir} && $(GO) test --race --cover ./... && cd $(CURDIR); \
+		(cd "$${dir}" && $(GO) test --race --cover ./...); \
 	done
 
 .PHONY: examples-lint
 examples-lint: golangci-lint
-	@for dir in $$(find . -mindepth 2 -name go.mod | sed -r 's/(.*)(go.mod)/\1/g'); do \
+	@set -e; for dir in $(EXAMPLE_DIRS); do \
 		echo "Running linter in $${dir}"; \
-		cd $(CURDIR)/$${dir} && $(GOLANGCI_LINT) run ./... --fix && cd $(CURDIR); \
+		(cd "$${dir}" && $(GOLANGCI_LINT) run ./... --fix); \
 	done
 
 .PHONY: lint
@@ -39,7 +44,12 @@ test: go-check
 
 ## Run all generate-* jobs in bulk.
 .PHONY: generate
-generate: generate-agents update-workflows-go-version update-workflows-golangci-lint-version
+generate: generate-mod generate-agents update-workflows-go-version update-workflows-golangci-lint-version
+
+.PHONY: generate-mod
+generate-mod: go-check
+	@$(GO) mod tidy
+	@$(MAKE) examples-mod
 
 .PHONY: generate-agents
 generate-agents:
@@ -65,6 +75,7 @@ YQ = $(LOCALBIN)/yq
 ## Tool Versions
 # GO_BUILDER_VERSION must be without 'v' prefix
 GO_BUILDER_VERSION = 1.26.1
+GO_TOOLCHAIN_AUTOINSTALL_VERSION ?= go$(GO_BUILDER_VERSION)
 GOLANGCI_LINT_VERSION = v2.11.4
 YQ_VERSION ?= v4.50.1
 
@@ -128,5 +139,5 @@ endef
 
 
 define error-if-empty
-@if [[ -z $(1) ]]; then echo "$(2) not installed"; false; fi
+@if [ -z "$(1)" ]; then echo "$(2) not installed"; false; fi
 endef
