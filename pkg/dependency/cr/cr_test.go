@@ -29,7 +29,7 @@ func TestParse(t *testing.T) {
 		"registry.deckhouse.io:5123/deckhouse/fe",
 		"192.168.1.1/deckhouse/fe",
 		"192.168.1.1:8080/deckhouse/fe",
-		"2001:db8:3333:4444:5555:6666:7777:8888/deckhouse/fe",
+		"[2001:db8:3333:4444:5555:6666:7777:8888]/deckhouse/fe",
 		"[2001:db8::1]:8080/deckhouse/fe",
 		"192.168.1.1:5123/deckhouse/fe",
 	}
@@ -38,7 +38,7 @@ func TestParse(t *testing.T) {
 		t.Run(tt, func(t *testing.T) {
 			u, err := parse(tt)
 			if err != nil {
-				t.Errorf("got error: %s", err)
+				t.Fatalf("parse(%q): %v", tt, err)
 			}
 			if u.String() != "//"+tt {
 				t.Errorf("got: %s, wanted: %s", u, tt)

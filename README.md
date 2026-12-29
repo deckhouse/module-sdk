@@ -1,6 +1,8 @@
 # Module SDK
 SDK to easy compile your hooks as a binary and integrate with addon operator
 
+For coding agents writing Go hooks, see [AGENTS.md](./AGENTS.md) for application settings, values, snapshots, Helm context and the SDK API.
+
 ## Usage
 
 ### Module-SDK version compatibility with Deckhouse
