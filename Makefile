@@ -39,7 +39,11 @@ test: go-check
 
 ## Run all generate-* jobs in bulk.
 .PHONY: generate
-generate: update-workflows-go-version update-workflows-golangci-lint-version
+generate: generate-agents update-workflows-go-version update-workflows-golangci-lint-version
+
+.PHONY: generate-agents
+generate-agents:
+	@bash internal/generate-agents.sh
 
 
 ##@ Dependencies

@@ -195,9 +195,8 @@ type ApplicationHookConfig struct {
 
 	Kubernetes []ApplicationKubernetesConfig
 
-	// OnStartup runs hook on application startup
-	// Attention! During the startup you don't have snapshots available
-	// use native KubeClient to fetch resources
+	// OnStartup runs before snapshots are available. Application hooks have no
+	// Kubernetes client. Use a Kubernetes binding to read objects after synchronization.
 	OnStartup          *OrderedConfig
 	OnBeforeHelm       *OrderedConfig
 	OnAfterHelm        *OrderedConfig
