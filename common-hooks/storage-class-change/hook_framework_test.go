@@ -309,7 +309,8 @@ func TestStorageClassChange_BySelectorDeleteErrorFailsHook(t *testing.T) {
 }
 
 // TestStorageClassChange_BeforeHookCheckGate validates that returning false
-// from BeforeHookCheck short-circuits the hook (no values, no errors).
+// from BeforeHookCheck short-circuits the hook (no values, no errors) and
+// reports no emptyDir usage.
 func TestStorageClassChange_BeforeHookCheckGate(t *testing.T) {
 	args := newArgs()
 	args.BeforeHookCheck = func(_ *pkg.HookInput) bool { return false }
@@ -330,6 +331,30 @@ metadata:
 
 	require.NoError(t, f.HookError())
 	assert.False(t, f.ValuesGet("myModule.internal.effectiveStorageClass").Exists())
+	assert.Zero(t, emptyDirUsage(t, f))
+}
+
+// TestStorageClassChange_BeforeHookCheckResetsEmptyDirUsage covers a workload that
+// is disabled while running on emptyDir: the metric must not stay at 1.
+func TestStorageClassChange_BeforeHookCheckResetsEmptyDirUsage(t *testing.T) {
+	enabled := true
+	args := newArgs()
+	args.BeforeHookCheck = func(_ *pkg.HookInput) bool { return enabled }
+
+	f := framework.HookExecutionConfigInit(t, hookConfigFor(args), func(ctx context.Context, in *pkg.HookInput) error {
+		return storageClassChange(ctx, in, args)
+	}, `{}`, `{}`)
+	f.KubeStateSet("")
+
+	f.RunHook()
+	require.NoError(t, f.HookError())
+	assert.InDelta(t, 1.0, emptyDirUsage(t, f), 0)
+
+	enabled = false
+
+	f.RunHook()
+	require.NoError(t, f.HookError())
+	assert.Zero(t, emptyDirUsage(t, f))
 }
 
 // emptyDirUsage returns the d8_emptydir_usage value the hook set during the last run.
