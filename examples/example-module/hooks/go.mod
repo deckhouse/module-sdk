@@ -6,9 +6,9 @@ require (
 	github.com/deckhouse/deckhouse/pkg/log v0.3.0
 	github.com/deckhouse/module-sdk v0.0.0
 	github.com/stretchr/testify v1.12.1
-	github.com/tidwall/gjson v1.22.2
-	k8s.io/api v0.35.8
-	k8s.io/apimachinery v0.35.8
+	github.com/tidwall/gjson v1.22.4
+	k8s.io/api v0.38.0
+	k8s.io/apimachinery v0.38.0
 )
 
 require (
